@@ -13,6 +13,7 @@
 import { join, dirname, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 
@@ -54,6 +55,8 @@ import {
   PUBLISH_STATUS,
 } from './lib/publish.js'
 import { likeNote, favNote, commentNote } from './lib/interact.js'
+import { validateVideoNote, validateVideoFile, publishVideoNote } from './lib/video.js'
+import { listDms, readDms, dmMe, sendDm, validateDmText, validateDmRecipient, DmError } from './lib/dm.js'
 import { runPatrol } from './lib/patrol.js'
 import {
   keyStatus,
@@ -286,6 +289,66 @@ export function apply(ctx, config) {
     } finally {
       locks.release('write')
     }
+  }
+
+  const dmProof = (to, text) => `${to}:${createHash('sha256').update(String(text)).digest('hex').slice(0, 32)}`
+
+  /** 私信写入：独立开关/额度，与赞藏评论共用单飞锁和风控冷却；未知结果留痕并阻止同文重发。 */
+  async function runDmSend(settings, args = {}) {
+    const toUserId = validateDmRecipient(args.toUserId)
+    const text = validateDmText(args.text)
+    const wantDry = args.dry === undefined || args.dry === null ? settings.dryRunDefault !== false : Boolean(args.dry)
+    if (!wantDry && settings.dmOn !== true) {
+      const err = new Error('dmOn=false（默认关）：请先在设置里打开私信发送开关'); err.gate = 'switch'; throw err
+    }
+    const used = await countVerifiedToday(dataDir, 'dm_send')
+    const g = checkWriteGate({ dry: wantDry, confirm: args.confirm === true, allowWrites: settings.allowWrites === true, settings, riskState: readRiskState(dataDir), postsToday: used, kind: 'dm_send', dailyCap: settings.dmPerDay })
+    if (!g.ok) { const err = new Error(g.message); err.gate = g.why; throw err }
+    if (g.dry) return { ok: true, dry: true, kind: 'dm', toUserId, submitted: false, changed: false, note: '干跑：只校验收件人和内容，不打开聊天、不输入、不发送。真实发送需 dry:false + confirm:true + allowWrites + dmOn。' }
+    if (locks.isHeld('write') || !locks.tryAcquire('write')) throw new Error('有写操作正在进行（单飞锁占用中），稍后再试')
+    const proof = dmProof(toUserId, text)
+    try {
+      const receipts = await readReceipts(dataDir)
+      const recentUnknown = receipts.some((r) => r.kind === 'dm_send' && r.status === 'unknown' && r.note === proof && Date.now() - Date.parse(r.ts) < 24 * 3600 * 1000)
+      if (recentUnknown) throw new Error('24 小时内有同一收件人、同一内容的私信结果未知：请先到小红书消息页人工核对；系统不会自动重发')
+      const cdp = await ensureCdp(settings)
+      const result = await sendDm({ cdp, toUserId, text, expectedSelfId: String(args.expectedSelfId || ''), expectedName: String(args.toName || '') })
+      const confirmed = result.status === 'confirmed_changed' && result.confirmed === true
+      const receipt = await appendReceipt(dataDir, { kind: 'dm_send', status: confirmed ? 'confirmed_changed' : 'unknown', noteId: toUserId, changed: confirmed, verified: confirmed, before: { count: result.beforeCount ?? null }, after: { count: result.afterCount ?? null, messageId: result.message?.id ?? '' }, note: proof })
+      await appendRunLog(dataDir, { ts: new Date().toISOString(), type: 'dm-send', ok: confirmed, verified: confirmed, toUserId, receiptId: receipt.receiptId, status: result.status }).catch(() => {})
+      return { ...result, kind: 'dm', receiptId: receipt.receiptId }
+    } finally { locks.release('write') }
+  }
+
+  /** 视频笔记：与图文分开的开关与流程，共用每日发布额度和写锁。 */
+  async function runVideoPublish(settings, args = {}) {
+    const base = validateVideoNote({ title: String(args?.title ?? ''), body: String(args?.body ?? ''), video: args?.video ?? '' })
+    const file = await validateVideoFile(base.video, { dataDir, imageRoots: settings.imageRoots })
+    const valid = { ...base, video: file.path, videoBytes: file.bytes }
+    const wantDry = args?.dry === undefined || args?.dry === null ? settings.dryRunDefault !== false : Boolean(args.dry)
+    if (!wantDry && settings.videoOn !== true) { const err = new Error('videoOn=false（默认关）：请先在设置里打开视频笔记开关'); err.gate = 'switch'; throw err }
+    const posts = await readPosts(dataDir)
+    const g = checkWriteGate({ dry: wantDry, confirm: args?.confirm === true, allowWrites: settings.allowWrites === true, settings, riskState: readRiskState(dataDir), postsToday: countTodayPosts(posts), kind: 'post_video', dailyCap: settings.postPerDay })
+    if (!g.ok) { const err = new Error(g.message); err.gate = g.why; throw err }
+    if (locks.isHeld('write') || !locks.tryAcquire('write')) throw new Error('有写操作正在进行（单飞锁占用中），稍后再试')
+    try {
+      if (g.dry) {
+        const record = await appendPostRecord(dataDir, { dry: true, ok: true, verified: false, kind: 'video', stage: 'dry', title: valid.title, bodyLength: valid.body.length, images: 0, videos: 1, videoBytes: valid.videoBytes, note: '干跑：本地参数/文件校验通过，未打开页面、未上传视频、未发布' })
+        stateCache = { at: 0, value: null }
+        return losslessJson({ ok: true, dry: true, kind: 'video', verified: false, unverified: true, submitted: false, publicVisible: false, title: valid.title, bodyLength: valid.body.length, videos: 1, videoBytes: valid.videoBytes, note: '视频笔记干跑完成：真实上传/提交尚未发生。真实发布需 dry:false + confirm:true + allowWrites + videoOn。', recordId: record.id })
+      }
+      const cdp = await ensureCdp(settings)
+      const result = await publishVideoNote({ cdp, post: valid, dry: false })
+      const record = await appendPostRecord(dataDir, { dry: false, ok: result.ok === true, verified: result.verified === true, kind: 'video', stage: result.stage ?? '', title: valid.title, bodyLength: valid.body.length, images: 0, videos: 1, videoBytes: valid.videoBytes, url: result.successUrl ?? '', note: result.note ?? '' })
+      await appendRunLog(dataDir, { ts: record.at, type: 'publish-video', dry: false, ok: record.ok, verified: record.verified, stage: record.stage }).catch(() => {})
+      await enqueue(dataDir, [{ type: 'publish', id: record.id, title: valid.title, text: `视频发布已提交（待人工核对）：《${valid.title}》` }]).catch(() => {})
+      stateCache = { at: 0, value: null }
+      return losslessJson({ ...result, recordId: record.id })
+    } catch (e) {
+      await appendPostRecord(dataDir, { dry: false, ok: false, verified: false, kind: 'video', stage: e?.status === 'unknown' ? 'unknown' : 'failed', title: valid.title, bodyLength: valid.body.length, images: 0, videos: 1, videoBytes: valid.videoBytes, error: String(e?.message ?? e).slice(0, 600), note: e?.status === 'unknown' ? '结果未知：不要自动重发，请到创作中心笔记管理人工核对' : '发布前/发布中明确失败，现场摘要见 error' }).catch(() => {})
+      stateCache = { at: 0, value: null }
+      throw e
+    } finally { locks.release('write') }
   }
 
   // ── 工具注册 ────────────────────────────────────────────
@@ -583,6 +646,65 @@ export function apply(ctx, config) {
       } finally {
         locks.release('write')
       }
+    },
+  })
+
+  // ── 视频笔记（独立流程与开关；真实路径待本机验收） ───────
+  register({
+    name: 'xhs_perch_post_video',
+    description:
+      '发一条小红书视频笔记（每次恰好 1 个本地视频，≤1GB，位于 dataDir 或 imageRoots 的普通文件，校验扩展名与魔数）。默认干跑，只做本地校验；真实发布需 dry:false + confirm:true + allowWrites:true + videoOn:true，受风控冷却、单飞锁与每日发布额度约束。真实流程只操作用带唯一 marker 的新建创作页：等页面就绪→CDP 上传视频→等编辑器→回读标题/正文→确认真实发布按钮可见且非 disabled→点击→等待 URL 级成功判据或明确失败。点击后的超时/断线一律 unknown，绝不自动重试；提交成功也仅表示进入审核，不等于公开可见。',
+    parameters: toToolParameters({
+      title: { type: 'string', description: '标题（可选，≤20 字）' },
+      body: { type: 'string', description: '正文（可选，≤1000 字；标题和正文不能都为空）' },
+      video: { type: 'string', description: '本地视频绝对/相对路径；仅 1 个，支持 mp4/mov/m4v/webm/avi/mkv（≤1GB）', required: true },
+      dry: { type: 'boolean', description: '试跑，默认 true：仅本地校验，不开页面、不上传、不发布', default: true },
+      confirm: { type: 'boolean', description: '明确确认真实提交（dry:false 时必须 true）', default: false },
+    }),
+    output: textOutput,
+    async execute(args) {
+      const settings = await loadSettings(dataDir)
+      return losslessJson(await runVideoPublish(settings, args || {}))
+    },
+  })
+
+  // ── 私信：读取只读，发送默认关且需确认与回执 ───────────
+  register({
+    name: 'xhs_perch_dms',
+    description:
+      '读取当前登录账号的小红书私信会话列表（action=list）或与某个 userId 的历史消息（action=history + userId），可带 limit。只读，不需要发送开关；通过运行中专用 Edge 的页面 cookie 请求小红书自身接口并解析。返回消息 id、文本、发/收件人、时间；这是网页私有接口，平台改版时可能失效，不保证全量，发送确认只认历史接口新增出站消息。',
+    parameters: toToolParameters({
+      action: { type: 'string', enum: ['list', 'history'], description: 'list=会话列表；history=指定 userId 的历史消息', required: true },
+      userId: { type: 'string', description: 'history 必填：对方的小红书 user_id' },
+      limit: { type: 'number', description: 'list 默认 20；history 默认 30', default: 30 },
+    }),
+    output: textOutput,
+    async execute(args) {
+      const settings = await loadSettings(dataDir)
+      const cdp = await ensureCdp(settings)
+      const action = String(args?.action || '')
+      if (action === 'list') return losslessJson(await listDms(cdp, { limit: Number(args?.limit) || 20 }))
+      if (action === 'history') return losslessJson(await readDms(cdp, { userId: String(args?.userId ?? ''), limit: Number(args?.limit) || 30 }))
+      throw new Error('action 只能是 list 或 history')
+    },
+  })
+
+  register({
+    name: 'xhs_perch_dm_send',
+    description:
+      '给小红书上的某个 userId 发送文本私信。默认干跑；真实发送需 dry:false + confirm:true + allowWrites:true + dmOn:true，并受每日额度、风控冷却、单飞锁。必须在真实网页打开目标会话（openUid=toUserId），核对当前登录账号、会话标题、输入框无草稿，输入后再次复核并回读文字，再派发 Enter。发送后只通过历史接口确认新增出站消息：找到才报 confirmed_changed 并计成功额度；未确认则报 unknown、留回执、24 小时内拒绝同收件人同内容重试，请人工核对。建议先用发给自己验证；不要用于私信骚扰。',
+    parameters: toToolParameters({
+      toUserId: { type: 'string', description: '收件人的小红书 user_id（不是昵称）', required: true },
+      toName: { type: 'string', description: '可选：期望的收件人昵称，用于和页面会话标题再次核对' },
+      text: { type: 'string', description: '私信文本，1–500 字，不截断', required: true },
+      expectedSelfId: { type: 'string', description: '可选：期望发件账号的 user_id；不一致则拒绝' },
+      dry: { type: 'boolean', description: '试跑，默认 true：仅校验，不打开会话不发送', default: true },
+      confirm: { type: 'boolean', description: '真实发送确认（dry:false 时必须 true）', default: false },
+    }),
+    output: textOutput,
+    async execute(args) {
+      const settings = await loadSettings(dataDir)
+      return losslessJson(await runDmSend(settings, args || {}))
     },
   })
 
@@ -1247,6 +1369,8 @@ function mountRoutes(server, deps) {
     } catch (e) {
       const body = { error: String(e?.message ?? e).slice(0, 1200) }
       if (e?.code) body.code = String(e.code)
+      if (e?.status) body.status = String(e.status)
+      if (e?.submitted === true) body.submitted = true
       send(res, body, 500)
     }
   }
@@ -1534,6 +1658,36 @@ function mountRoutes(server, deps) {
       } finally {
         locks.release('write')
       }
+    }),
+
+    // ── 视频笔记与私信 ──
+    '/__xhs-perch/publish/video': route(async ({ body }) => {
+      const settings = await loadSettings(dataDir)
+      const result = await runVideoPublish(settings, body || {})
+      try { return { body: typeof result === 'string' ? JSON.parse(result) : result } } catch { return { body: result } }
+    }),
+
+    '/__xhs-perch/dms/list': route(async ({ url }) => {
+      const settings = await loadSettings(dataDir)
+      const cdp = await ensureCdp(settings)
+      const r = await listDms(cdp, { limit: Number(url.searchParams.get('limit')) || 20 })
+      return { body: r }
+    }),
+
+    '/__xhs-perch/dms/history': route(async ({ url }) => {
+      const userId = String(url.searchParams.get('userId') ?? '').trim()
+      if (!userId) return { status: 400, body: { ok: false, error: 'userId 必填' } }
+      const settings = await loadSettings(dataDir)
+      const cdp = await ensureCdp(settings)
+      const r = await readDms(cdp, { userId, limit: Number(url.searchParams.get('limit')) || 30 })
+      return { body: r }
+    }),
+
+    '/__xhs-perch/dms/send': route(async ({ body }) => {
+      const settings = await loadSettings(dataDir)
+      const result = await runDmSend(settings, body || {})
+      stateCache = { at: 0, value: null }
+      return { body: result }
     }),
 
     '/__xhs-perch/posts': route(async ({ url }) => {
