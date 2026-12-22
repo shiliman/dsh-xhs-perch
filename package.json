@@ -1,0 +1,76 @@
+{
+  "name": "dsh-xhs-perch",
+  "version": "0.2.0",
+  "description": "独立第三方 DSH 插件（非小红书官方）：逛逛、搜索并记录小红书笔记，带本地手记、巡检日记、受开关与额度保护的真实互动，以及默认干跑的图文发布。",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.jpg",
+    "./package.json": "./package.json"
+  },
+  "icon": "./icon.jpg",
+  "files": [
+    "index.js",
+    "client.js",
+    "lib/*.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.jpg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": []
+    },
+    "compatibility": {
+      "dsh": ">=0.3.0-rc.4 <0.5.0",
+      "node": ">=22",
+      "profiles": [
+        "desktop",
+        "web"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.3.0-rc.4 <0.5.0"
+  },
+  "author": "shiliman <349072235+shiliman@users.noreply.github.com>",
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "xiaohongshu",
+    "xiaohongshu-api",
+    "xhs",
+    "rednote",
+    "notes",
+    "comment",
+    "cdp",
+    "publish",
+    "search",
+    "login",
+    "patrol",
+    "diary",
+    "memory",
+    "wake",
+    "ai",
+    "llm",
+    "qwen",
+    "zhipu"
+  ],
+  "contributors": [
+    "Lh1314-China (upstream dsh-xhs-perch)"
+  ]
+}

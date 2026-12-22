@@ -1,0 +1,7 @@
+# Local-only runtime output and dependencies
+node_modules/
+.tmp/
+out/
+digest/
+data/
+test/last-run.txt

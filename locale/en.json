@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Xiaohongshu Tide",
+    "description": "Plug Xiaohongshu (RED) into DSH: search, note detail, comments, creator profiles, discover feed, image-note publishing over CDP (dry-run default; images must be regular files under dataDir/imageRoots; real submission calibrated on-device, but the success page only means under review and not public visibility), interactions (off by default), patrol with history/memory/diary, model route auto-discovery (https public hosts only), risk cooldown, master pause / quiet hours and responsible-session wake channel. Master pause only pauses auto patrol/wake delivery and does not block manual writes."
+  }
+}
